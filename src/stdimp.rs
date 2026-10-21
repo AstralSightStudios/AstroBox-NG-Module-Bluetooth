@@ -567,6 +567,15 @@ impl StdImp {
         }
 
         let device = device_opt.ok_or(ConnectError::DeviceNotFound)?;
+        // iOS 上一台外设只有一条物理连接、所有 App 共用。连接前就已被系统连着，通常是手机里
+        // 别的 App（后台的小米运动健康）占着这条链路，两边会在同一个会话上互相挤掉。
+        #[cfg(target_os = "ios")]
+        if Self::ble_connected_devices(adapter)
+            .await
+            .is_ok_and(|devices| devices.iter().any(|other| other.id() == device.id()))
+        {
+            log::info!("BLE {addr} is already connected by another app on this phone; the link may be shared");
+        }
         let setup = tokio::time::timeout(Duration::from_secs(20), async {
             // A system-connected peripheral still needs a connection owned by this central.
             adapter.connect_device(&device).await
