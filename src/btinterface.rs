@@ -111,12 +111,15 @@ impl_error!(
 pub enum SubscribeError {
     Disconnected,
     BleCharaNotFound,
+    /// 系统蓝牙配对没完成：用户拒绝了配对请求、配对超时，或者手机还留着设备已经忘掉的旧配对。
+    PairingFailed,
 }
 
 impl_error!(
     SubscribeError,
     Disconnected => "SubscribeError: disconnected",
     BleCharaNotFound => "ble characteristic not found",
+    PairingFailed => "bluetooth pairing failed",
 );
 
 #[derive(Debug)]

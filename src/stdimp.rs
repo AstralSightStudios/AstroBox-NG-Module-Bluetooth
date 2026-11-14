@@ -40,6 +40,39 @@ static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 #[cfg(not(target_os = "android"))]
 static BLE_ADAPTER: tokio::sync::OnceCell<Adapter> = tokio::sync::OnceCell::const_new();
 
+/// 打开通知（写 CCCD）和读服务特征的等待上限。iOS 上这两步碰到需要加密的特征会先弹系统配对
+/// 请求，请求要压到用户点完才返回，留够点配对的时间；app 侧的整体连接超时在 iOS 上相应放宽。
+#[cfg(all(not(target_os = "android"), target_os = "ios"))]
+const BLE_NOTIFY_SETUP_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(all(not(target_os = "android"), not(target_os = "ios")))]
+const BLE_NOTIFY_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(all(not(target_os = "android"), target_os = "ios"))]
+const BLE_SERVICE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(all(not(target_os = "android"), not(target_os = "ios")))]
+const BLE_SERVICE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 这次 GATT 操作失败是不是因为系统配对没完成：拒绝配对、配对/加密超时，或者手机还留着设备
+/// 已经忘掉的配对信息（CoreBluetooth 的 PeerRemovedPairingInformation 归在 ConnectionFailed）。
+/// 这种情况继续发协议包没有意义，应当直接让这次连接失败并提示用户。
+#[cfg(not(target_os = "android"))]
+fn is_ble_pairing_error(err: &bluest::Error) -> bool {
+    use bluest::error::AttError;
+    match err.kind() {
+        BluestErrorKind::Protocol(att) => matches!(
+            att,
+            AttError::INSUFFICIENT_AUTHENTICATION
+                | AttError::INSUFFICIENT_AUTHORIZATION
+                | AttError::INSUFFICIENT_ENCRYPTION
+                | AttError::INSUFFICIENT_ENCRYPTION_KEY_SIZE
+        ),
+        BluestErrorKind::ConnectionFailed => true,
+        // CoreBluetooth 把 EncryptionTimedOut 归到 Timeout；其它平台的 GATT 操作超时也会落到这里，
+        // 但那时链路同样没法用，按失败处理不会误伤正常连接。
+        BluestErrorKind::Timeout => cfg!(any(target_os = "ios", target_os = "macos")),
+        _ => false,
+    }
+}
+
 pub fn init(app: AppHandle) -> tauri::Result<()> {
     app.plugin(btclassic_spp::init())?;
     let _ = APP_HANDLE.set(app);
@@ -645,15 +678,55 @@ impl StdImp {
             .await
             .map_err(|err| match err {
                 SubscribeError::BleCharaNotFound => SendError::BleCharaNotFound,
-                SubscribeError::Disconnected => SendError::Disconnected,
+                SubscribeError::Disconnected | SubscribeError::PairingFailed => {
+                    SendError::Disconnected
+                }
             })?;
         for item in data {
-            chara
-                .write_without_response(&item)
-                .await
-                .map_err(|_| SendError::Disconnected)?;
+            Self::write_without_response_bounded(&chara, &item).await?;
         }
         Ok(())
+    }
+
+    /// 有时间上限的无响应写入。
+    ///
+    /// CoreBluetooth 偶发丢掉「可以继续写」回调（`peripheralIsReadyToSendWriteWithoutResponse`），
+    /// bluest 的写入就会一直等下去，`send_lock` 也一直攥着：链路看着还连着，其实再也发不出一个包，
+    /// SAR 只能干等超时。苹果平台上每次只等一小段，到点重新进去查 `canSendWriteWithoutResponse`
+    /// （回调丢了但标志位已经恢复时，下一次就能写出去）；bluest 在苹果上的这次写入可以安全取消——
+    /// 真正调用 `writeValue` 和返回是同一次同步派发，被取消时一定还没写。
+    /// 其它平台的写入不保证可取消（取消后可能已经写出去，重写会把一帧拆开的分片写重），
+    /// 所以只设一个总上限。超过上限按断链处理，SAR 收到发送失败会重启会话。
+    #[cfg(not(target_os = "android"))]
+    async fn write_without_response_bounded(
+        chara: &Characteristic,
+        data: &[u8],
+    ) -> Result<(), SendError> {
+        const TOTAL_BUDGET: Duration = Duration::from_secs(8);
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        const POLL_SLICE: Duration = Duration::from_millis(400);
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        const POLL_SLICE: Duration = TOTAL_BUDGET;
+
+        let deadline = tokio::time::Instant::now() + TOTAL_BUDGET;
+        loop {
+            let slice_end = (tokio::time::Instant::now() + POLL_SLICE).min(deadline);
+            match tokio::time::timeout_at(slice_end, chara.write_without_response(data)).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(err)) => {
+                    log::warn!("BLE write failed: {err}");
+                    return Err(SendError::Disconnected);
+                }
+                Err(_) if tokio::time::Instant::now() < deadline => continue,
+                Err(_) => {
+                    log::warn!(
+                        "BLE write did not complete within {}s; treating the link as lost",
+                        TOTAL_BUDGET.as_secs()
+                    );
+                    return Err(SendError::Disconnected);
+                }
+            }
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -711,12 +784,16 @@ impl StdImp {
             }
             let (ready_tx, ready_rx) = oneshot::channel();
             let task = tauri::async_runtime::spawn(async move {
-                let mut notify = match tokio::time::timeout(Duration::from_secs(10), chara.notify()).await {
+                let mut notify = match tokio::time::timeout(BLE_NOTIFY_SETUP_TIMEOUT, chara.notify()).await {
                     Ok(Ok(notify)) => notify,
                     result => {
+                        let error = match &result {
+                            Ok(Err(err)) if is_ble_pairing_error(err) => SubscribeError::PairingFailed,
+                            _ => SubscribeError::Disconnected,
+                        };
                         log::warn!("BLE notification setup failed for {uuid}: {}",
                             match result { Ok(Err(err)) => err.to_string(), _ => "timed out".to_string() });
-                        let _ = ready_tx.send(Err(SubscribeError::Disconnected));
+                        let _ = ready_tx.send(Err(error));
                         return;
                     }
                 };
@@ -736,12 +813,31 @@ impl StdImp {
             });
             session.notification_tasks.lock().unwrap().insert(uuid, task);
             ready_rx.await.map_err(|_| SubscribeError::Disconnected)??;
+            // 读一次小米服务特征。需要加密的读写会让系统先弹配对请求，读请求压到配对结束才回来，
+            // 所以这一步同时是「配对没完成就别开始发协议包」的闸门：配对还在等用户点的时候就开始
+            // 发 L1/认证包，手环那边要么丢包要么把配对搅掉，连接必然失败，随后的重连又会再弹一次配对。
+            // 读失败（包括拒绝了配对）照旧继续往下连：这一步以前一直是尽力而为，有的用户一直不配对
+            // 也能正常用，不能因为它把连接判失败。
             if let Some(service_uuid) = session.char_bundle.service {
                 if let Ok(service_chara) =
                     Self::addressed_ble_get_or_discover_chara(&session, service_uuid).await
                 {
-                    if !matches!(tokio::time::timeout(Duration::from_secs(5), service_chara.read()).await, Ok(Ok(_))) {
-                        log::debug!("Failed to read Xiaomi service characteristic");
+                    match tokio::time::timeout(BLE_SERVICE_PROBE_TIMEOUT, service_chara.read()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) if is_ble_pairing_error(&err) => {
+                            log::warn!(
+                                "BLE pairing did not complete while reading {service_uuid}: {err}; continuing unpaired"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            log::warn!("Failed to read Xiaomi service characteristic: {err}");
+                        }
+                        Err(_) => {
+                            log::warn!(
+                                "Reading Xiaomi service characteristic timed out after {}s",
+                                BLE_SERVICE_PROBE_TIMEOUT.as_secs()
+                            );
+                        }
                     }
                 }
             }
@@ -1469,11 +1565,14 @@ impl BluetoothInterface for StdImp {
                 vec![data],
                 characteristic,
             )),
+            // BLE 会话在 Kotlin 侧是 GATT，没有 SPP 的 socket/发送 actor：走 `send` 永远返回
+            // 「not connected」，安卓上 BLE 设备（vivo、只开 BLE 的小米设备）一个包都发不出去。
+            // ab4baf5 按地址拆会话时把这里误改成了 `send`。
             #[cfg(target_os = "android")]
             ConnectType::BLE => Self::app()
                 .ok_or(SendError::Disconnected)?
                 .btclassic_spp()
-                .send(addr, &data)
+                .send_ble(addr, &data)
                 .map_err(|_| SendError::Disconnected),
         }
     }
