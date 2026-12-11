@@ -385,6 +385,22 @@ pub fn rfcomm_mux(kind: u8, command: bool, values: &[u8]) -> Vec<u8> {
     v
 }
 
+/// 多个串口服务共存时，按设备协议的通道偏好排序。
+pub fn prioritize_spp_channels(discovered: &[u8], preferred: &[u8]) -> Vec<u8> {
+    let mut channels = Vec::new();
+    for channel in preferred {
+        if discovered.contains(channel) && !channels.contains(channel) {
+            channels.push(*channel);
+        }
+    }
+    for channel in discovered.iter().chain(preferred.iter()) {
+        if !channels.contains(channel) {
+            channels.push(*channel);
+        }
+    }
+    channels
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +424,24 @@ mod tests {
         let (el, n) = sdp_parse(&lists).unwrap();
         assert_eq!(n, lists.len());
         assert_eq!(sdp_rfcomm_channels(&el), vec![5]);
+    }
+
+    #[test]
+    fn preferred_advertised_channel_wins_over_sdp_record_order() {
+        assert_eq!(prioritize_spp_channels(&[6, 5], &[5, 1]), vec![5, 6, 1]);
+        assert_eq!(prioritize_spp_channels(&[5, 6], &[5, 1]), vec![5, 6, 1]);
+    }
+
+    #[test]
+    fn channel_order_preserves_discovered_services_and_fallbacks() {
+        assert_eq!(prioritize_spp_channels(&[5], &[5, 1]), vec![5, 1]);
+        assert_eq!(prioritize_spp_channels(&[6], &[5, 1]), vec![6, 5, 1]);
+        assert_eq!(prioritize_spp_channels(&[], &[5, 1]), vec![5, 1]);
+    }
+
+    #[test]
+    fn channel_order_deduplicates_and_respects_protocol_preference() {
+        assert_eq!(prioritize_spp_channels(&[1, 6, 5, 6], &[5, 1, 5]), vec![5, 1, 6]);
     }
 
     #[test]
