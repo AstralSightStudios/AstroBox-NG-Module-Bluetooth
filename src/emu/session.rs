@@ -1121,15 +1121,12 @@ impl Session {
             return Err(format!("encryption failed (status 0x{st:02x})"));
         }
 
-        let mut channels = self.sdp_spp_channels().unwrap_or_else(|err| {
+        let discovered = self.sdp_spp_channels().unwrap_or_else(|err| {
             self.with(|st| st.note(format!("SDP: {err}; using fallback channels")));
             Vec::new()
         });
-        for ch in fallback {
-            if !channels.contains(ch) {
-                channels.push(*ch);
-            }
-        }
+        let channels = prioritize_spp_channels(&discovered, fallback);
+        self.with(|st| st.note(format!("SPP channel order: {channels:?}")));
         self.rfcomm_open_mux()?;
         for ch in channels {
             match self.rfcomm_open_dlc(ch) {
