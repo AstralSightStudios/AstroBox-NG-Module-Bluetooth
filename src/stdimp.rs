@@ -1454,11 +1454,15 @@ impl BluetoothInterface for StdImp {
         match connect_type {
             ConnectType::SPP => {
                 let app = Self::app().ok_or(ConnectError::DeviceNotFound)?;
-                let remove_bond = unpair_before_connect.unwrap_or(true);
+                let remove_bond = unpair_before_connect.unwrap_or(false);
                 app.btclassic_spp()
                     .connect(&addr, remove_bond, &fallback_channels)
                     .map_err(|_| ConnectError::DeviceNotFound)
                     .and_then(|result| {
+                        #[cfg(target_os = "android")]
+                        if result.pairing_failed {
+                            return Err(ConnectError::PairingFailed);
+                        }
                         if result.ret {
                             Ok(())
                         } else {

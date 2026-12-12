@@ -85,12 +85,14 @@ impl_error!(
 pub enum ConnectError {
     DeviceNotFound,
     TargetRejected,
+    PairingFailed,
 }
 
 impl_error!(
     ConnectError,
     DeviceNotFound => "device not found",
     TargetRejected => "target rejected",
+    PairingFailed => "bluetooth pairing failed",
 );
 
 #[derive(Debug)]
