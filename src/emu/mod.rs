@@ -162,6 +162,42 @@ impl EmuBridge {
         })
     }
 
+    fn service_target(&self, addr: &str) -> Result<(Arc<Session>, [u8; 6]), String> {
+        let session = self.session().ok_or("emulator bridge detached")?;
+        let addr = codec::parse_bdaddr(&crate::stdimp::normalize_addr_for_dedup(addr))
+            .ok_or("invalid Bluetooth address")?;
+        Ok((session, addr))
+    }
+
+    pub fn paired(&self, addr: &str) -> bool {
+        self.service_target(addr).is_ok_and(|(session, addr)| session.paired(addr))
+    }
+
+    pub fn connect_service(&self, addr: &str, uuid: [u8; 16]) -> Result<(), String> {
+        let (session, addr) = self.service_target(addr)?;
+        session.connect_target(addr, &[], false, Some(uuid), false)
+    }
+
+    pub fn reconnect_service(&self, addr: &str, uuid: [u8; 16]) -> Result<(), String> {
+        let (session, addr) = self.service_target(addr)?;
+        session.connect_target(addr, &[], false, Some(uuid), true)
+    }
+
+    pub fn pending_confirmation(&self) -> Option<(String, String)> {
+        self.session()?.pending_confirmation()
+    }
+
+    pub fn confirm(&self, addr: &str, code: &str, accepted: bool) -> Result<(), String> {
+        let (session, addr) = self.service_target(addr)?;
+        session.confirm(addr, code, accepted)
+    }
+
+    pub fn cancel_pending(&self) {
+        if let Some(session) = self.session() {
+            session.cancel_pending();
+        }
+    }
+
     pub fn set_on_connected(&self, cb: Arc<dyn Fn() + Send + Sync + 'static>) {
         if let Some(s) = self.session() {
             s.set_connected_callback(Some(cb));

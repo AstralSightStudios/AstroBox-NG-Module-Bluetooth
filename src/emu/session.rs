@@ -94,6 +94,9 @@ struct Link {
     chans: Vec<L2Chan>,
     sdp: SdpClient,
     rfcomm: Rfcomm,
+    service: Option<[u8; 16]>,
+    reconnect_only: bool,
+    confirmation: Option<String>,
 }
 
 impl Link {
@@ -111,6 +114,9 @@ impl Link {
             chans: Vec::new(),
             sdp: SdpClient::default(),
             rfcomm: Rfcomm::default(),
+            service: None,
+            reconnect_only: false,
+            confirmation: None,
         }
     }
 
@@ -144,6 +150,7 @@ pub struct SessionStatus {
     pub encrypted: bool,
     pub rfcomm_channel: Option<u8>,
     pub spp_open: bool,
+    pub custom_rfcomm: bool,
     pub tx_bytes: u64,
     pub rx_bytes: u64,
 }
@@ -181,6 +188,16 @@ struct Stack {
 }
 
 impl Stack {
+    fn confirm(&mut self, addr: [u8; 6], code: &str, accepted: bool) -> Result<(), String> {
+        let link = self.link.as_mut().ok_or("no pairing request")?;
+        if !link.up() || link.addr != addr || link.confirmation.as_deref() != Some(code) {
+            return Err("stale pairing request".into());
+        }
+        link.confirmation = None;
+        self.command(if accepted { 0x042C } else { 0x042D }, &addr);
+        Ok(())
+    }
+
     fn note(&mut self, msg: String) {
         log::info!(target: "emubt", "{msg}");
         if self.log.len() >= LOG_LINES {
@@ -303,6 +320,7 @@ impl Stack {
                 if let Some(link) = self.link.as_mut() {
                     if link.handle == le16(p, 1) & 0x0FFF {
                         link.disconnected = Some(reason);
+                        link.confirmation = None;
                         let was_open = link.rfcomm.open;
                         link.rfcomm.open = false;
                         link.rfcomm.closed = true;
@@ -352,15 +370,26 @@ impl Stack {
             }
             0x31 if p.len() >= 6 => {
                 let mut rp = p[0..6].to_vec();
-                rp.extend_from_slice(&[IO_NO_INPUT_NO_OUTPUT, 0x00, AUTH_GENERAL_BONDING]);
+                if self.link.as_ref().is_some_and(|l| l.service.is_some()) {
+                    // DisplayYesNo, general bonding with numeric comparison.
+                    rp.extend_from_slice(&[0x01, 0x00, 0x05]);
+                } else {
+                    rp.extend_from_slice(&[IO_NO_INPUT_NO_OUTPUT, 0x00, AUTH_GENERAL_BONDING]);
+                }
                 self.command(0x042B, &rp);
             }
             0x33 if p.len() >= 10 => {
                 let value = u32::from_le_bytes([p[6], p[7], p[8], p[9]]);
-                self.note(format!(
-                    "pairing: confirm on the band (code {value:06}); accepted here"
-                ));
-                self.command(0x042C, &p[0..6]);
+                match self.link.as_mut() {
+                    Some(link) if link.addr == p[..6] && link.up() && !link.reconnect_only => {
+                        if link.service.is_some() {
+                            link.confirmation = Some(format!("{value:06}"));
+                        } else {
+                            self.command(0x042C, &p[..6]);
+                        }
+                    }
+                    _ => self.command(0x042D, &p[..6]),
+                }
             }
             0x34 if p.len() >= 6 => self.command(0x042F, &p[0..6]),
             0x36 if p.len() >= 7 => {
@@ -1009,6 +1038,7 @@ impl Session {
             encrypted: link.is_some_and(|l| l.encrypt.is_some_and(|(s, m)| s == 0 && m != 0)),
             rfcomm_channel: link.filter(|l| l.rfcomm.open).map(|l| l.rfcomm.dlci >> 1),
             spp_open: link.is_some_and(|l| l.rfcomm.open),
+            custom_rfcomm: link.is_some_and(|l| l.up() && l.service.is_some()),
             tx_bytes: st.tx_bytes,
             rx_bytes: st.rx_bytes,
         }
@@ -1043,9 +1073,43 @@ impl Session {
         st.link.as_ref().filter(|l| l.rfcomm.open).map(|l| l.rfcomm.n1)
     }
 
+    pub fn paired(&self, addr: [u8; 6]) -> bool {
+        self.st.lock().unwrap().keys.contains_key(&addr)
+    }
+
+    pub fn pending_confirmation(&self) -> Option<(String, String)> {
+        let st = self.st.lock().unwrap();
+        let link = st.link.as_ref()?;
+        Some((format_bdaddr(&link.addr), link.confirmation.clone()?))
+    }
+
+    pub fn confirm(&self, addr: [u8; 6], code: &str, accepted: bool) -> Result<(), String> {
+        self.with(|st| st.confirm(addr, code, accepted))
+    }
+
+    pub fn cancel_pending(&self) {
+        self.with(|st| {
+            if let Some(link) = st.link.as_mut() {
+                let addr = link.addr;
+                if link.confirmation.take().is_some() {
+                    st.command(0x042D, &addr);
+                }
+            }
+        });
+        self.close();
+    }
+
     /// Page the band, bond, encrypt and open its SPP channel.
     pub fn connect(&self, addr: [u8; 6], fallback: &[u8], unpair: bool) -> Result<(), String> {
+        self.connect_target(addr, fallback, unpair, None, false)
+    }
+
+    pub fn connect_target(&self, addr: [u8; 6], fallback: &[u8], unpair: bool,
+        service: Option<[u8; 16]>, reconnect_only: bool) -> Result<(), String> {
         let _op = self.op_lock.lock().unwrap();
+        if reconnect_only && !self.paired(addr) {
+            return Err("device has no saved pairing".into());
+        }
         if self.st.lock().unwrap().link.as_ref().is_some_and(|l| l.up()) {
             self.disconnect_link();
         }
@@ -1053,7 +1117,10 @@ impl Session {
             if unpair && st.keys.remove(&addr).is_some() {
                 st.save_keys();
             }
-            st.link = Some(Link::new(addr));
+            let mut link = Link::new(addr);
+            link.service = service;
+            link.reconnect_only = reconnect_only;
+            st.link = Some(link);
             st.note(format!("connecting to {}", format_bdaddr(&addr)));
         });
         let mut params = addr.to_vec();
@@ -1067,7 +1134,7 @@ impl Session {
             return Err(format!("the band did not answer the page (status 0x{status:02x})"));
         }
 
-        let result = self.secure_and_open(fallback);
+        let result = self.secure_and_open(fallback, service, reconnect_only);
         if result.is_err() {
             self.disconnect_link();
         } else {
@@ -1084,7 +1151,7 @@ impl Session {
         st.link.as_ref().filter(|l| l.up()).map(|l| l.handle).ok_or_else(|| "link lost".into())
     }
 
-    fn secure_and_open(&self, fallback: &[u8]) -> Result<(), String> {
+    fn secure_and_open(&self, fallback: &[u8], service: Option<[u8; 16]>, reconnect_only: bool) -> Result<(), String> {
         // authenticate, re-pairing once if the band no longer has our key
         for attempt in 0..2 {
             let h = self.handle()?;
@@ -1096,7 +1163,7 @@ impl Session {
             })?;
             match status {
                 0 => break,
-                0x06 if attempt == 0 => {
+                0x06 if attempt == 0 && !reconnect_only => {
                     self.with(|st| {
                         let addr = st.link.as_ref().map(|l| l.addr);
                         if let Some(a) = addr {
@@ -1121,11 +1188,18 @@ impl Session {
             return Err(format!("encryption failed (status 0x{st:02x})"));
         }
 
-        let discovered = self.sdp_spp_channels().unwrap_or_else(|err| {
+        let discovered = if service.is_some() {
+            self.sdp_channels(service)?
+        } else { self.sdp_channels(None).unwrap_or_else(|err| {
             self.with(|st| st.note(format!("SDP: {err}; using fallback channels")));
             Vec::new()
-        });
-        let channels = prioritize_spp_channels(&discovered, fallback);
+        }) };
+        let channels = if service.is_some() {
+            if discovered.is_empty() { return Err("RFCOMM service unavailable".into()); }
+            discovered
+        } else {
+            prioritize_spp_channels(&discovered, fallback)
+        };
         self.with(|st| st.note(format!("SPP channel order: {channels:?}")));
         self.rfcomm_open_mux()?;
         for ch in channels {
@@ -1188,10 +1262,15 @@ impl Session {
         });
     }
 
-    fn sdp_spp_channels(&self) -> Result<Vec<u8>, String> {
+    fn sdp_channels(&self, service: Option<[u8; 16]>) -> Result<Vec<u8>, String> {
         let cid = self.l2cap_open(PSM_SDP)?;
-        // ServiceSearchAttributeRequest: (SerialPort) all attributes
-        let mut req = sdp_seq(&[0x19, 0x11, 0x01]);
+        let mut req = if let Some(uuid) = service {
+            let mut el = vec![0x1c];
+            el.extend_from_slice(&uuid);
+            sdp_seq(&el)
+        } else {
+            sdp_seq(&[0x19, 0x11, 0x01])
+        };
         req.extend_from_slice(&[0xFF, 0xFF]);
         req.extend_from_slice(&sdp_seq(&[0x0A, 0x00, 0x00, 0xFF, 0xFF]));
         self.with(|st| {
@@ -1208,7 +1287,8 @@ impl Session {
         self.l2cap_close(cid);
         let lists = lists??;
         let (el, _) = sdp_parse(&lists).ok_or("malformed SDP attribute lists")?;
-        let channels = sdp_rfcomm_channels(&el);
+        let mut channels = sdp_rfcomm_channels(&el);
+        channels.retain(|ch| (1..=30).contains(ch));
         self.with(|st| st.note(format!("SDP: SPP on RFCOMM channel(s) {channels:?}")));
         Ok(channels)
     }
@@ -1335,5 +1415,27 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    #[test]
+    fn numeric_confirmation_requires_matching_pending_link() {
+        let addr = [5; 6];
+        let mut link = Link::new(addr);
+        link.connected = Some(0);
+        link.service = Some([4;16]);
+        let mut st = Stack { link: Some(link), ..Default::default() };
+        let mut event = addr.to_vec();
+        event.extend_from_slice(&73u32.to_le_bytes());
+        st.on_event(0x33, &event);
+        assert!(st.out.is_empty());
+        assert!(st.confirm([6;6], "000073", true).is_err());
+        assert!(st.confirm(addr, "000074", true).is_err());
+        st.confirm(addr, "000073", true).unwrap();
+        assert!(st.confirm(addr, "000073", true).is_err());
+        assert_eq!(st.out.len(),1);
     }
 }
