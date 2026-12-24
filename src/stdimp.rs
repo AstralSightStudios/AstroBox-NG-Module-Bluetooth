@@ -704,7 +704,7 @@ impl StdImp {
     ) -> Result<(), SendError> {
         const TOTAL_BUDGET: Duration = Duration::from_secs(8);
         #[cfg(any(target_os = "ios", target_os = "macos"))]
-        const POLL_SLICE: Duration = Duration::from_millis(400);
+        const POLL_SLICE: Duration = Duration::from_millis(80);
         #[cfg(not(any(target_os = "ios", target_os = "macos")))]
         const POLL_SLICE: Duration = TOTAL_BUDGET;
 
@@ -743,7 +743,7 @@ impl StdImp {
             .get(&key)
             .cloned()?;
         let uuid = characteristic.or(session.char_bundle.sent)?;
-        tauri::async_runtime::block_on(async {
+        let max_len = tauri::async_runtime::block_on(async {
             Self::addressed_ble_get_or_discover_chara(&session, uuid)
                 .await
                 .ok()?
@@ -751,7 +751,11 @@ impl StdImp {
                 .await
                 .ok()
         })
-        .filter(|len| *len > 0)
+        .filter(|len| *len > 0);
+        if let Some(len) = max_len {
+            log::info!("BLE max_write_len for {addr}: {len}");
+        }
+        max_len
     }
 
     #[cfg(not(target_os = "android"))]
