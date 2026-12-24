@@ -1600,6 +1600,19 @@ impl BluetoothInterface for StdImp {
                 characteristic,
             ));
         }
+        if self.addressed_connect_type(addr) == Some(ConnectType::SPP) {
+            let addr = addr.to_owned();
+            return Box::pin(async move {
+                let app = Self::app().ok_or(SendError::Disconnected)?;
+                tokio::task::spawn_blocking(move || {
+                    app.btclassic_spp()
+                        .send(&addr, &data)
+                        .map_err(|_| SendError::Disconnected)
+                })
+                .await
+                .map_err(|_| SendError::Disconnected)?
+            });
+        }
         let addr = addr.to_owned();
         Box::pin(async move { self.send(&addr, data, characteristic) })
     }
@@ -1614,6 +1627,22 @@ impl BluetoothInterface for StdImp {
         #[cfg(not(target_os = "android"))]
         if self.addressed_connect_type(addr) == Some(ConnectType::BLE) {
             return Box::pin(self.addressed_ble_send_many(addr.to_string(), data, characteristic));
+        }
+        if self.addressed_connect_type(addr) == Some(ConnectType::SPP) {
+            let addr = addr.to_owned();
+            return Box::pin(async move {
+                let app = Self::app().ok_or(SendError::Disconnected)?;
+                tokio::task::spawn_blocking(move || {
+                    for item in data {
+                        app.btclassic_spp()
+                            .send(&addr, &item)
+                            .map_err(|_| SendError::Disconnected)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| SendError::Disconnected)?
+            });
         }
         let addr = addr.to_owned();
         Box::pin(async move {
