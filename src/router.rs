@@ -74,6 +74,32 @@ impl BluetoothInterface for Router {
             .connect(addr, connect_type, spp_fallback_channels, unpair_before_connect)
     }
 
+    fn connect_async(
+        &self,
+        addr: String,
+        connect_type: ConnectType,
+        spp_fallback_channels: Vec<u8>,
+        unpair_before_connect: Option<bool>,
+        persistent: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ConnectError>> + Send + '_>> {
+        if Self::emulated(&addr) {
+            return Box::pin(async move {
+                tokio::task::spawn_blocking(move || {
+                    emu::bridge().connect(&addr, &spp_fallback_channels, false)
+                })
+                .await
+                .map_err(|_| ConnectError::TargetRejected)?
+            });
+        }
+        self.platform.connect_async(
+            addr,
+            connect_type,
+            spp_fallback_channels,
+            unpair_before_connect,
+            persistent,
+        )
+    }
+
     fn set_on_connected_listener(
         &self,
         addr: &str,

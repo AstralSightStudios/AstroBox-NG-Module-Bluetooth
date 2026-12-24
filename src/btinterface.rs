@@ -81,11 +81,12 @@ impl_error!(
     AdapterNotFound => "adapter not found",
 );
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectError {
     DeviceNotFound,
     TargetRejected,
     PairingFailed,
+    TimedOut,
 }
 
 impl_error!(
@@ -93,6 +94,7 @@ impl_error!(
     DeviceNotFound => "device not found",
     TargetRejected => "target rejected",
     PairingFailed => "bluetooth pairing failed",
+    TimedOut => "connection timed out",
 );
 
 #[derive(Debug)]
@@ -170,6 +172,21 @@ pub trait BluetoothInterface: Send + Sync + Debug {
         spp_fallback_channels: Vec<u8>,
         unpair_before_connect: Option<bool>,
     ) -> Result<(), ConnectError>;
+    /// Async connect path. When `persistent` is true on iOS BLE, the underlying
+    /// CoreBluetooth `connectPeripheral` request stays armed without a short
+    /// timeout until the peripheral returns or the future is dropped/canceled.
+    fn connect_async(
+        &self,
+        addr: String,
+        connect_type: ConnectType,
+        spp_fallback_channels: Vec<u8>,
+        unpair_before_connect: Option<bool>,
+        _persistent: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ConnectError>> + Send + '_>> {
+        Box::pin(async move {
+            self.connect(addr, connect_type, spp_fallback_channels, unpair_before_connect)
+        })
+    }
     fn set_on_connected_listener(
         &self,
         addr: &str,

@@ -73,6 +73,39 @@ fn is_ble_pairing_error(err: &bluest::Error) -> bool {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn classify_ble_connect_error_parts(kind: BluestErrorKind, message: &str) -> ConnectError {
+    use bluest::error::AttError;
+    if matches!(
+        kind,
+        BluestErrorKind::Protocol(
+            AttError::INSUFFICIENT_AUTHENTICATION
+                | AttError::INSUFFICIENT_AUTHORIZATION
+                | AttError::INSUFFICIENT_ENCRYPTION
+                | AttError::INSUFFICIENT_ENCRYPTION_KEY_SIZE
+        )
+    ) {
+        return ConnectError::PairingFailed;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("peer removed pairing")
+        || lower.contains("pairing")
+        || lower.contains("encryption")
+        || lower.contains("authentication")
+    {
+        return ConnectError::PairingFailed;
+    }
+    if kind == BluestErrorKind::Timeout {
+        return ConnectError::TimedOut;
+    }
+    ConnectError::TargetRejected
+}
+
+#[cfg(not(target_os = "android"))]
+fn classify_ble_connect_error(err: &bluest::Error) -> ConnectError {
+    classify_ble_connect_error_parts(err.kind(), &err.to_string())
+}
+
 pub fn init(app: AppHandle) -> tauri::Result<()> {
     app.plugin(btclassic_spp::init())?;
     let _ = APP_HANDLE.set(app);
@@ -536,7 +569,7 @@ impl StdImp {
     }
 
     #[cfg(not(target_os = "android"))]
-    async fn connect_addressed_ble(&self, addr: String) -> Result<(), ConnectError> {
+    async fn connect_addressed_ble(&self, addr: String, persistent: bool) -> Result<(), ConnectError> {
         let key = Self::addressed_key(&addr);
         let adapter = Self::ble_adapter().await?;
 
@@ -548,7 +581,13 @@ impl StdImp {
             ).await;
         }
 
-        let mut device_opt = self.ble_scanned_devices.lock().unwrap().get(&addr).cloned();
+        let mut device_opt = if cfg!(target_os = "ios") && persistent {
+            // Persistent reconnect after a drop/reboot should retrieve a fresh CBPeripheral
+            // handle from CoreBluetooth rather than reusing a potentially stale scan cache entry.
+            None
+        } else {
+            self.ble_scanned_devices.lock().unwrap().get(&addr).cloned()
+        };
 
         #[cfg(target_os = "ios")]
         if device_opt.is_none() {
@@ -572,6 +611,11 @@ impl StdImp {
                     .unwrap()
                     .insert(addr.clone(), device.clone());
             }
+        }
+
+        #[cfg(target_os = "ios")]
+        if device_opt.is_none() && persistent {
+            device_opt = self.ble_scanned_devices.lock().unwrap().get(&addr).cloned();
         }
 
         if device_opt.is_none() {
@@ -609,30 +653,78 @@ impl StdImp {
         {
             log::info!("BLE {addr} is already connected by another app on this phone; the link may be shared");
         }
-        let setup = tokio::time::timeout(Duration::from_secs(20), async {
-            // A system-connected peripheral still needs a connection owned by this central.
-            adapter.connect_device(&device).await
-                .map_err(|err| {
+
+        // Stage 1: Link-layer connect.
+        // On iOS persistent auto-reconnect, keep CoreBluetooth's `connectPeripheral:` armed
+        // without a short timeout so the OS catches the device as soon as it finishes rebooting
+        // and starts advertising; dropping this future cancels the pending request cleanly.
+        let connect_res = if persistent && cfg!(target_os = "ios") {
+            log::info!("BLE persistent connect armed for {addr}; waiting for peripheral");
+            adapter.connect_device(&device).await.map_err(|err| {
+                log::warn!("BLE persistent connect failed for {addr}: {err}");
+                classify_ble_connect_error(&err)
+            })
+        } else {
+            let connect_timeout = if cfg!(target_os = "ios") {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(20)
+            };
+            match tokio::time::timeout(connect_timeout, adapter.connect_device(&device)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => {
                     log::warn!("BLE connect failed for {addr}: {err}");
-                    ConnectError::TargetRejected
-                })?;
+                    Err(classify_ble_connect_error(&err))
+                }
+                Err(_) => {
+                    log::warn!(
+                        "BLE connect timed out for {addr} after {}s",
+                        connect_timeout.as_secs()
+                    );
+                    Err(ConnectError::TimedOut)
+                }
+            }
+        };
+        if let Err(err) = connect_res {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                adapter.disconnect_device(&device),
+            )
+            .await;
+            return Err(err);
+        }
+
+        // Stage 2: GATT service & characteristic setup (always bounded once LL is connected).
+        let setup = tokio::time::timeout(Duration::from_secs(20), async {
             if let Err(err) = device.pair().await {
                 log::warn!("BLE pair failed for {addr}: {err}");
             }
             let services = device.discover_services().await.map_err(|err| {
                 log::warn!("BLE service discovery failed for {addr}: {err}");
-                ConnectError::TargetRejected
+                classify_ble_connect_error(&err)
             })?;
             Self::build_addressed_ble_session(device.clone(), services).await
-        }).await;
+        })
+        .await;
         let session = match setup {
             Ok(Ok(session)) => session,
-            result => {
-                log::warn!("BLE setup failed for {addr}; timed_out={}", result.is_err());
+            Ok(Err(err)) => {
+                log::warn!("BLE GATT setup failed for {addr}: {err}");
                 let _ = tokio::time::timeout(
-                    Duration::from_secs(3), adapter.disconnect_device(&device),
-                ).await;
-                return Err(ConnectError::TargetRejected);
+                    Duration::from_secs(3),
+                    adapter.disconnect_device(&device),
+                )
+                .await;
+                return Err(err);
+            }
+            Err(_) => {
+                log::warn!("BLE GATT setup timed out for {addr}");
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    adapter.disconnect_device(&device),
+                )
+                .await;
+                return Err(ConnectError::TimedOut);
             }
         };
         self.addressed_ble_sessions
@@ -854,6 +946,11 @@ impl StdImp {
         let key = Self::addressed_key(addr);
         let session = self.addressed_ble_sessions.lock().unwrap().remove(&key);
         self.addressed_on_connected.lock().unwrap().remove(&key);
+        #[cfg(target_os = "ios")]
+        {
+            self.ble_scanned_devices.lock().unwrap().remove(addr);
+            self.ble_scanned_devices.lock().unwrap().remove(&key);
+        }
         let Some(session) = session else {
             return Ok(());
         };
@@ -1475,7 +1572,9 @@ impl BluetoothInterface for StdImp {
                     })
             }
             #[cfg(not(target_os = "android"))]
-            ConnectType::BLE => tauri::async_runtime::block_on(self.connect_addressed_ble(addr)),
+            ConnectType::BLE => {
+                tauri::async_runtime::block_on(self.connect_addressed_ble(addr, false))
+            }
             #[cfg(target_os = "android")]
             ConnectType::BLE => {
                 let app = Self::app().ok_or(ConnectError::DeviceNotFound)?;
@@ -1490,6 +1589,81 @@ impl BluetoothInterface for StdImp {
                         }
                     })
             }
+        }
+    }
+
+    fn connect_async(
+        &self,
+        addr: String,
+        connect_type: ConnectType,
+        spp_fallback_channels: Vec<u8>,
+        unpair_before_connect: Option<bool>,
+        persistent: bool,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ConnectError>> + Send + '_>>
+    {
+        let key = Self::addressed_key(&addr);
+        self.addressed_connect_types
+            .lock()
+            .unwrap()
+            .insert(key, connect_type);
+        let fallback_channels = if spp_fallback_channels.is_empty() {
+            vec![5, 1]
+        } else {
+            spp_fallback_channels
+                .into_iter()
+                .filter(|channel| *channel != 0)
+                .collect()
+        };
+        let fallback_channels = if fallback_channels.is_empty() {
+            vec![5, 1]
+        } else {
+            fallback_channels
+        };
+
+        match connect_type {
+            #[cfg(not(target_os = "android"))]
+            ConnectType::BLE => Box::pin(self.connect_addressed_ble(addr, persistent)),
+            ConnectType::SPP => Box::pin(async move {
+                let app = Self::app().ok_or(ConnectError::DeviceNotFound)?;
+                let remove_bond = unpair_before_connect.unwrap_or(false);
+                tokio::task::spawn_blocking(move || {
+                    app.btclassic_spp()
+                        .connect(&addr, remove_bond, &fallback_channels)
+                        .map_err(|_| ConnectError::DeviceNotFound)
+                        .and_then(|result| {
+                            #[cfg(target_os = "android")]
+                            if result.pairing_failed {
+                                return Err(ConnectError::PairingFailed);
+                            }
+                            if result.ret {
+                                Ok(())
+                            } else {
+                                Err(ConnectError::TargetRejected)
+                            }
+                        })
+                })
+                .await
+                .map_err(|_| ConnectError::TargetRejected)?
+            }),
+            #[cfg(target_os = "android")]
+            ConnectType::BLE => Box::pin(async move {
+                let _ = persistent;
+                let app = Self::app().ok_or(ConnectError::DeviceNotFound)?;
+                tokio::task::spawn_blocking(move || {
+                    app.btclassic_spp()
+                        .connect_ble(&addr)
+                        .map_err(|_| ConnectError::DeviceNotFound)
+                        .and_then(|result| {
+                            if result.ret {
+                                Ok(())
+                            } else {
+                                Err(ConnectError::TargetRejected)
+                            }
+                        })
+                })
+                .await
+                .map_err(|_| ConnectError::TargetRejected)?
+            }),
         }
     }
 
@@ -1754,6 +1928,48 @@ mod tests {
     fn vivo_manufacturer_data_rejects_non_vivo_payloads() {
         assert!(StdImp::parse_vivo_manufacturer_data(&[1, 2, 3]).is_none());
         assert!(StdImp::parse_vivo_manufacturer_data(&[0; 12]).is_none());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn classifies_ble_connect_errors_accurately() {
+        use crate::btinterface::ConnectError;
+        use bluest::error::{AttError, ErrorKind};
+        assert_eq!(
+            super::classify_ble_connect_error_parts(
+                ErrorKind::ConnectionFailed,
+                "connection failed:  (Peer removed pairing information)",
+            ),
+            ConnectError::PairingFailed
+        );
+        assert_eq!(
+            super::classify_ble_connect_error_parts(
+                ErrorKind::Timeout,
+                "connection timed out: (The connection has timed out unexpectedly.)",
+            ),
+            ConnectError::TimedOut
+        );
+        assert_eq!(
+            super::classify_ble_connect_error_parts(
+                ErrorKind::Timeout,
+                "Encryption timed out",
+            ),
+            ConnectError::PairingFailed
+        );
+        assert_eq!(
+            super::classify_ble_connect_error_parts(
+                ErrorKind::Protocol(AttError::INSUFFICIENT_ENCRYPTION),
+                "att error",
+            ),
+            ConnectError::PairingFailed
+        );
+        assert_eq!(
+            super::classify_ble_connect_error_parts(
+                ErrorKind::ConnectionFailed,
+                "connection limit reached",
+            ),
+            ConnectError::TargetRejected
+        );
     }
 
     #[test]
