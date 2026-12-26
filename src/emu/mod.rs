@@ -1,10 +1,4 @@
-//! Bluetooth bridge to the band emulator (qemu-miwear).
-//!
-//! The emulator's virtual radio joins the band's Bluetooth controller to a
-//! second, standard HCI controller that it serves over TCP. This module is
-//! the host stack on that controller: devices it discovers there are routed
-//! here by [`crate::router::Router`], so the regular connect / bind flows
-//! run unchanged against the emulated band over SPP.
+//! 模拟器通过 TCP 提供虚拟蓝牙控制器。设备路由按蓝牙地址选择对应的控制器。
 
 mod codec;
 mod session;
@@ -16,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::Serialize;
 use tauri::ipc::Channel;
 
-pub use session::{FoundDevice, SessionStatus};
+pub use session::{FoundDevice, ServicePort, SessionStatus};
 use session::Session;
 
 use crate::btinterface::{
@@ -49,7 +43,7 @@ impl std::fmt::Debug for EmuBridge {
     }
 }
 
-/// The process-wide bridge (one emulator at a time).
+/// 一个进程同时接入一个模拟器控制器。
 pub fn bridge() -> &'static EmuBridge {
     static BRIDGE: OnceLock<EmuBridge> = OnceLock::new();
     BRIDGE.get_or_init(|| EmuBridge { inner: Mutex::new(Bridge::default()) })
@@ -64,8 +58,7 @@ impl EmuBridge {
         inner.session.clone()
     }
 
-    /// Attach to the emulator's peer HCI socket and look for the band.
-    /// Link keys are kept in `key_store` so a band bonds only once.
+    /// 重连时从 `key_store` 读取该控制器的蓝牙配对记录。
     pub fn attach(&self, host: &str, port: u16, key_store: Option<PathBuf>) -> Result<BridgeStatus, String> {
         self.detach();
         let session = Session::open(host, port, key_store)?;
@@ -74,7 +67,6 @@ impl EmuBridge {
             inner.session = Some(session.clone());
             inner.endpoint = Some(format!("{host}:{port}"));
         }
-        // a short inquiry so the band is known before anyone scans
         session.inquiry(2, None)?;
         Ok(self.status())
     }
@@ -100,27 +92,24 @@ impl EmuBridge {
         }
     }
 
-    /// Look for the band again (it may have booted after the attach).
     pub fn rescan(&self) -> Result<(), String> {
-        let session = self.session().ok_or("the emulator bridge is not attached")?;
+        let session = self.session().ok_or("尚未接入模拟器")?;
         session.inquiry(4, None)
     }
 
-    /// List a band by its address (see `Session::add_device`).
     pub fn add_device(&self, addr: &str) -> Result<(), String> {
-        let session = self.session().ok_or("the emulator bridge is not attached")?;
+        let session = self.session().ok_or("尚未接入模拟器")?;
         let a = codec::parse_bdaddr(&crate::stdimp::normalize_addr_for_dedup(addr))
-            .ok_or_else(|| format!("not a Bluetooth address: {addr}"))?;
+            .ok_or_else(|| format!("蓝牙地址格式无效（{addr}）"))?;
         session.add_device(a);
         Ok(())
     }
 
-    /// Bridge log lines from index `since`; returns the next index.
+    /// 返回从 `since` 开始的日志和下次读取的起始位置。
     pub fn log(&self, since: usize) -> (usize, Vec<String>) {
         self.session().map(|s| s.log_lines(since)).unwrap_or((0, Vec::new()))
     }
 
-    /// Whether `addr` is a device on the emulator's radio.
     pub fn owns(&self, addr: &str) -> bool {
         match (self.session(), codec::parse_bdaddr(&crate::stdimp::normalize_addr_for_dedup(addr))) {
             (Some(s), Some(a)) => s.knows(&a),
@@ -163,14 +152,27 @@ impl EmuBridge {
     }
 
     fn service_target(&self, addr: &str) -> Result<(Arc<Session>, [u8; 6]), String> {
-        let session = self.session().ok_or("emulator bridge detached")?;
+        let session = self.session().ok_or("模拟器已断开")?;
         let addr = codec::parse_bdaddr(&crate::stdimp::normalize_addr_for_dedup(addr))
-            .ok_or("invalid Bluetooth address")?;
+            .ok_or("蓝牙地址格式无效")?;
         Ok((session, addr))
     }
 
     pub fn paired(&self, addr: &str) -> bool {
         self.service_target(addr).is_ok_and(|(session, addr)| session.paired(addr))
+    }
+
+    /// 手表服务端口仅在创建时绑定的本地控制器会话中有效。
+    pub fn local_service(&self, addr: &str, uuid: [u8; 16]) -> Result<ServicePort, String> {
+        let addr = codec::parse_bdaddr(addr).ok_or("蓝牙地址格式无效")?;
+        let session = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.endpoint.as_deref().is_some_and(|ep| ep.starts_with("127.0.0.1:")) {
+                return Err("管理手表需连接本机模拟器".into());
+            }
+            inner.session.clone().ok_or("模拟器已断开")?
+        };
+        ServicePort::new(session, addr, uuid)
     }
 
     pub fn connect_service(&self, addr: &str, uuid: [u8; 16]) -> Result<(), String> {
