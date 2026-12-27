@@ -91,13 +91,41 @@ impl BluetoothInterface for Router {
                 .map_err(|_| ConnectError::TargetRejected)?
             });
         }
-        self.platform.connect_async(
+        let log_addr = addr.clone();
+        let fut = self.platform.connect_async(
             addr,
             connect_type,
             spp_fallback_channels,
             unpair_before_connect,
             persistent,
-        )
+        );
+        Box::pin(async move {
+            let started = std::time::Instant::now();
+            log::info!(
+                "[bt::router] connect_async start addr={} type={:?} unpair={:?} persistent={}",
+                log_addr,
+                connect_type,
+                unpair_before_connect,
+                persistent
+            );
+            let res = fut.await;
+            match &res {
+                Ok(()) => log::info!(
+                    "[bt::router] connect_async ok addr={} type={:?} elapsed={}ms",
+                    log_addr,
+                    connect_type,
+                    started.elapsed().as_millis()
+                ),
+                Err(err) => log::warn!(
+                    "[bt::router] connect_async failed addr={} type={:?} elapsed={}ms err={:?}",
+                    log_addr,
+                    connect_type,
+                    started.elapsed().as_millis(),
+                    err
+                ),
+            }
+            res
+        })
     }
 
     fn set_on_connected_listener(
