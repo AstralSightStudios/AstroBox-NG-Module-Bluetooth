@@ -1,13 +1,4 @@
-//! A minimal BR/EDR host for the emulator bridge.
-//!
-//! The emulator exposes the peer side of its virtual radio as an H4 HCI
-//! controller on a socket. This host drives it like a phone would: it
-//! discovers the band, pages it, bonds with Secure Simple Pairing (as a
-//! NoInputNoOutput device, so the band asks its user to confirm), turns on
-//! encryption, finds the SPP server channel over SDP and opens it over
-//! RFCOMM with credit based flow control. It also answers what the band
-//! asks of a phone: L2CAP information/echo requests and SDP queries (with
-//! no records), refusing every other channel.
+//! 模拟器的 H4 控制器由本机托管，蓝牙配对记录按设备地址保存。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -27,12 +18,12 @@ pub type ConnectedCallback = Arc<dyn Fn() + Send + Sync>;
 pub type FoundCallback = Arc<dyn Fn(String, String) + Send + Sync>;
 
 const LOCAL_NAME: &str = "AstroBox";
-/// Class of Device: Phone / Smartphone, with networking/audio/telephony.
+/// 设备类别为智能手机，服务类别包含网络、音频和电话。
 const LOCAL_COD: [u8; 3] = [0x0C, 0x02, 0x5A];
 const L2CAP_MTU: u16 = 1013;
 const RFCOMM_CREDITS: u8 = 7;
 const IO_NO_INPUT_NO_OUTPUT: u8 = 0x03;
-/// Authentication_Requirements: MITM not required, general bonding.
+/// 通用绑定，认证时不要求中间人防护。
 const AUTH_GENERAL_BONDING: u8 = 0x04;
 const LOG_LINES: usize = 400;
 
@@ -140,7 +131,6 @@ impl Link {
     }
 }
 
-/// What the bridge shows about itself.
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStatus {
@@ -171,16 +161,17 @@ struct Stack {
     on_found: Option<FoundCallback>,
     known: Vec<([u8; 6], String)>,
     link: Option<Link>,
+    link_generation: u64,
     keys: HashMap<[u8; 6], [u8; 16]>,
     key_store: Option<PathBuf>,
     data_cb: Option<DataCallback>,
     connected_cb: Option<ConnectedCallback>,
     log: Vec<String>,
-    /// lines dropped from the front of `log`, so indices stay absolute
+    /// 日志游标包含已淘汰的行数。
     log_dropped: usize,
     tx_bytes: u64,
     rx_bytes: u64,
-    /// work for the reader thread once the state lock is released
+    /// 读线程在释放状态锁后派发本批事件。
     deliveries: Vec<Vec<u8>>,
     found: Vec<(String, String)>,
     link_lost: bool,
@@ -189,9 +180,9 @@ struct Stack {
 
 impl Stack {
     fn confirm(&mut self, addr: [u8; 6], code: &str, accepted: bool) -> Result<(), String> {
-        let link = self.link.as_mut().ok_or("no pairing request")?;
+        let link = self.link.as_mut().ok_or("没有待确认的配对请求")?;
         if !link.up() || link.addr != addr || link.confirmation.as_deref() != Some(code) {
-            return Err("stale pairing request".into());
+            return Err("配对请求已失效".into());
         }
         link.confirmation = None;
         self.command(if accepted { 0x042C } else { 0x042D }, &addr);
@@ -211,7 +202,7 @@ impl Stack {
         self.out.push(hci_command(opcode, params));
     }
 
-    /// One L2CAP frame to the band, fragmented to the controller's ACL size.
+    /// L2CAP 帧的分片长度受控制器单个 ACL 包容量约束。
     fn l2cap(&mut self, frame: Vec<u8>) {
         let Some(link) = self.link.as_ref() else { return };
         let handle = link.handle;
@@ -273,13 +264,13 @@ impl Stack {
         }
     }
 
-    /* ---- HCI events ---- */
-
     fn on_event(&mut self, code: u8, p: &[u8]) {
         match code {
+            // 命令完成事件携带返回参数，状态事件只提供状态码。
             0x0E if p.len() >= 3 => self.cmd_done = Some((le16(p, 1), p[3..].to_vec())),
             0x0F if p.len() >= 4 => self.cmd_done = Some((le16(p, 2), vec![p[0]])),
             0x01 => self.inquiring = false,
+            // 扩展查询结果可直接提供设备名，其他结果先用蓝牙地址标识。
             0x02 | 0x22 | 0x2F if p.len() >= 7 => {
                 let mut addr = [0u8; 6];
                 addr.copy_from_slice(&p[1..7]);
@@ -297,6 +288,7 @@ impl Stack {
                     self.remember(addr, Some(cstr(&p[7..])));
                 }
             }
+            // 连接建立时按设备地址匹配，断开事件按控制器分配的句柄匹配。
             0x03 if p.len() >= 11 => {
                 let status = p[0];
                 let handle = le16(p, 1) & 0x0FFF;
@@ -309,7 +301,7 @@ impl Stack {
                 ));
             }
             0x04 if p.len() >= 6 => {
-                // the band paging us: this host only connects out
+                // 模拟器桥仅允许本机发起连接。
                 let mut rp = p[0..6].to_vec();
                 rp.push(0x0F);
                 self.command(0x040A, &rp);
@@ -343,6 +335,7 @@ impl Stack {
                 }
                 self.note(format!("encryption change: status 0x{:02x} mode {}", p[0], p[3]));
             }
+            // 控制器按地址查询已保存的链路密钥，首次配对后上报新密钥。
             0x17 if p.len() >= 6 => {
                 let mut addr = [0u8; 6];
                 addr.copy_from_slice(&p[0..6]);
@@ -371,7 +364,7 @@ impl Stack {
             0x31 if p.len() >= 6 => {
                 let mut rp = p[0..6].to_vec();
                 if self.link.as_ref().is_some_and(|l| l.service.is_some()) {
-                    // DisplayYesNo, general bonding with numeric comparison.
+                    // 手表服务采用数字比较配对，需在两端确认六位配对码。
                     rp.extend_from_slice(&[0x01, 0x00, 0x05]);
                 } else {
                     rp.extend_from_slice(&[IO_NO_INPUT_NO_OUTPUT, 0x00, AUTH_GENERAL_BONDING]);
@@ -399,8 +392,7 @@ impl Stack {
         }
     }
 
-    /// LE Advertising Reports: a bound band no longer answers inquiries
-    /// but still advertises (its reconnect beacon), from its public address.
+    /// 已绑定设备可通过带有公开地址的低功耗重连广播被发现。
     fn on_le_adv_reports(&mut self, p: &[u8]) {
         let Some(&count) = p.first() else { return };
         let mut i = 1;
@@ -423,7 +415,7 @@ impl Stack {
             let shown = name.clone().unwrap_or_else(|| format_bdaddr(&addr));
             self.note(format!("LE advertising: found {} ({shown})", format_bdaddr(&addr)));
             if name.is_none() {
-                // the name comes over BR/EDR (Remote Name Request Complete)
+                // 设备名由经典蓝牙的远程名称事件补齐。
                 let mut rp = addr.to_vec();
                 rp.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
                 self.command(0x0419, &rp);
@@ -432,8 +424,6 @@ impl Stack {
             self.found.push((format_bdaddr(&addr), shown));
         }
     }
-
-    /* ---- ACL / L2CAP ---- */
 
     fn on_acl(&mut self, handle_flags: u16, data: &[u8]) {
         let Some(link) = self.link.as_mut() else { return };
@@ -487,6 +477,7 @@ impl Stack {
 
     fn on_signal(&mut self, code: u8, ident: u8, d: &[u8]) {
         match code {
+            // 设备主动请求的通道仅开放给 SDP 服务查询。
             SIG_CONN_REQ if d.len() >= 4 => {
                 let (psm, scid) = (le16(d, 0), le16(d, 2));
                 let Some(link) = self.link.as_mut() else { return };
@@ -511,7 +502,7 @@ impl Stack {
                 } else {
                     let mut rsp = vec![0, 0];
                     rsp.extend_from_slice(&scid.to_le_bytes());
-                    rsp.extend_from_slice(&[0x02, 0x00, 0, 0]); // PSM not supported
+                    rsp.extend_from_slice(&[0x02, 0x00, 0, 0]); // 不支持该服务复用号
                     self.signal(SIG_CONN_RSP, ident, &rsp);
                     self.note(format!("refused L2CAP channel for PSM 0x{psm:04x}"));
                 }
@@ -532,6 +523,7 @@ impl Stack {
                     }
                 }
             }
+            // 双向配置均已确认时，通道才可收发业务数据。
             SIG_CONF_REQ if d.len() >= 4 => {
                 let dcid = le16(d, 0);
                 let Some(chan) = self.link.as_mut().and_then(|l| l.chan(dcid)) else { return };
@@ -558,6 +550,7 @@ impl Stack {
                     chan.refused = Some(result);
                 }
             }
+            // 仅关闭承载当前 RFCOMM 会话的通道时才通知上层断连。
             SIG_DISC_REQ if d.len() >= 4 => {
                 let dcid = le16(d, 0);
                 if let Some(link) = self.link.as_mut() {
@@ -583,7 +576,7 @@ impl Stack {
                 let kind = le16(d, 0);
                 let mut rsp = kind.to_le_bytes().to_vec();
                 match kind {
-                    0x0002 => rsp.extend_from_slice(&[0, 0, 0, 0, 0, 0]), // basic mode only
+                    0x0002 => rsp.extend_from_slice(&[0, 0, 0, 0, 0, 0]), // 仅支持基本模式
                     0x0003 => {
                         rsp.extend_from_slice(&[0, 0]);
                         rsp.extend_from_slice(&[0x02, 0, 0, 0, 0, 0, 0, 0]);
@@ -597,8 +590,6 @@ impl Stack {
         }
     }
 
-    /* ---- SDP ---- */
-
     fn send_sdp(&mut self, remote: u16, pdu: u8, tid: u16, params: &[u8]) {
         let mut p = vec![pdu];
         p.extend_from_slice(&tid.to_be_bytes());
@@ -607,7 +598,7 @@ impl Stack {
         self.l2cap(l2cap_frame(remote, &p));
     }
 
-    /// The band's queries of this host: it offers no services.
+    /// 本机的 SDP 查询响应包含空服务列表。
     fn on_sdp_request(&mut self, remote: u16, p: &[u8]) {
         if p.len() < 5 {
             return;
@@ -628,12 +619,12 @@ impl Stack {
             return;
         }
         if p[0] != 0x07 || p.len() < 7 {
-            sdp.result = Some(Err(format!("SDP error response 0x{:02x}", p[0])));
+            sdp.result = Some(Err(format!("服务查询失败（0x{:02x}）", p[0])));
             return;
         }
         let count = be16(p, 5) as usize;
         let Some(lists) = p.get(7..7 + count) else {
-            sdp.result = Some(Err("short SDP response".into()));
+            sdp.result = Some(Err("蓝牙服务信息不完整".into()));
             return;
         };
         sdp.lists.extend_from_slice(lists);
@@ -642,7 +633,7 @@ impl Stack {
             sdp.result = Some(Ok(std::mem::take(&mut sdp.lists)));
             return;
         }
-        // more to come: repeat the request with the continuation state
+        // 分页查询沿用上一页返回的续传标记。
         sdp.tid = sdp.tid.wrapping_add(1);
         let (cid, tid) = (sdp.cid, sdp.tid);
         let mut params = sdp.request.clone();
@@ -650,8 +641,6 @@ impl Stack {
         let remote = link.chan(cid).map(|c| c.remote).unwrap_or(0);
         self.send_sdp(remote, 0x06, tid, &params);
     }
-
-    /* ---- RFCOMM ---- */
 
     fn rfcomm_send(&mut self, dlci: u8, cr: bool, control: u8, credits: Option<u8>, info: &[u8]) {
         let Some(link) = self.link.as_ref() else { return };
@@ -669,6 +658,7 @@ impl Stack {
         let Some(f) = rfcomm_parse(b, cfc) else { return };
         let dlci_ours = link.rfcomm.dlci;
         match (f.dlci, f.control) {
+            // 通道零的确认帧决定多路复用器状态。
             (0, RF_UA) => self.link.as_mut().unwrap().rfcomm.mux_up = Some(true),
             (0, RF_DM) => self.link.as_mut().unwrap().rfcomm.mux_up = Some(false),
             (0, RF_UIH) => self.on_mux(&f.info),
@@ -689,9 +679,10 @@ impl Stack {
                 }
             }
             (d, RF_SABM) => {
-                // the band opening a DLC to this host: it has no servers
+                // 本机不接受设备发起的数据通道。
                 self.rfcomm_send(d, false, RF_DM | RF_PF, None, &[]);
             }
+            // 两端独立维护发送额度，只有带负载的数据帧消耗接收额度。
             (d, RF_UIH) if d == dlci_ours => {
                 let rf = &mut self.link.as_mut().unwrap().rfcomm;
                 if let Some(c) = f.credits {
@@ -756,7 +747,7 @@ impl Stack {
                 let r = if v.len() >= 8 {
                     v
                 } else {
-                    // 115200 8N1, no flow control, all parameters
+                    // 串口参数为 115200、8N1，无流控。
                     vec![v.first().copied().unwrap_or(0), 0x07, 0x03, 0x00, 0x11, 0x13, 0x7F, 0x3F]
                 };
                 self.rfcomm_send(0, true, RF_UIH, None, &rfcomm_mux(MUX_RPN, false, &r));
@@ -768,6 +759,99 @@ impl Stack {
                 self.rfcomm_send(0, true, RF_UIH, None, &rfcomm_mux(MUX_NSC, false, &[m[0]]));
             }
             _ => {}
+        }
+    }
+}
+
+/// 服务端口按控制器会话、设备地址和链路代次识别当前连接。
+pub struct ServicePort {
+    session: Arc<Session>,
+    addr: [u8; 6],
+    local: String,
+    generation: u64,
+    callback: Option<DataCallback>,
+}
+
+impl ServicePort {
+    pub(super) fn new(session: Arc<Session>, addr: [u8; 6], uuid: [u8; 16]) -> Result<Self, String> {
+        let st = session.st.lock().unwrap();
+        if st.link.as_ref().and_then(|l| l.service) != Some(uuid) {
+            return Err("模拟器当前连接的服务与所选服务不符".into());
+        }
+        let port = Self {
+            session: Arc::clone(&session),
+            addr,
+            local: format_bdaddr(&st.local),
+            generation: st.link_generation,
+            callback: None,
+        };
+        drop(st);
+        if !port.reconnectable() {
+            return Err("已配对的模拟器设备服务不可用".into());
+        }
+        Ok(port)
+    }
+
+    pub fn local_addr(&self) -> &str {
+        &self.local
+    }
+
+    // 手表主动关闭服务通道后，同一代链路仍可重连。
+    fn reconnectable(&self) -> bool {
+        let st = self.session.st.lock().unwrap();
+        self.session.alive()
+            && st.link_generation == self.generation
+            && st.keys.contains_key(&self.addr)
+            && st.link.as_ref().is_some_and(|link| {
+                link.addr == self.addr && link.service.is_some()
+            })
+    }
+
+    pub fn connected(&self) -> bool {
+        let st = self.session.st.lock().unwrap();
+        self.session.alive()
+            && st.link_generation == self.generation
+            && self.callback.as_ref().is_none_or(|cb| {
+                st.data_cb.as_ref().is_some_and(|current| Arc::ptr_eq(current, cb))
+            })
+            && st.link.as_ref().is_some_and(|link| {
+                link.addr == self.addr && link.up() && link.rfcomm.open
+                    && link.service.is_some()
+                    && link.encrypt.is_some_and(|(status, mode)| status == 0 && mode != 0)
+            })
+    }
+
+    /// 旧链路的关闭事件归原接收端，新接收端从下一次连接起生效。
+    pub fn reopen(&mut self, uuid: [u8; 16], callback: DataCallback) -> Result<(), String> {
+        let _op = self.session.op_lock.lock().unwrap();
+        if !self.reconnectable() {
+            return Err("模拟器配对记录或服务已变更，需重新连接".into());
+        }
+        self.session.disconnect_link();
+        self.callback = Some(callback.clone());
+        self.session.set_data_callback(Some(callback));
+        let result = self.session.connect_locked(self.addr, &[], false, Some(uuid), true);
+        self.generation = self.session.st.lock().unwrap().link_generation;
+        result
+    }
+
+    pub fn send(&self, data: &[u8]) -> Result<(), String> {
+        let _op = self.session.op_lock.lock().unwrap();
+        if !self.connected() {
+            return Err("模拟器服务已断开".into());
+        }
+        self.session.send(data)
+    }
+}
+
+impl Drop for ServicePort {
+    fn drop(&mut self) {
+        let Some(callback) = &self.callback else { return };
+        let mut st = self.session.st.lock().unwrap();
+        if st.link_generation == self.generation
+            && st.data_cb.as_ref().is_some_and(|current| Arc::ptr_eq(current, callback))
+        {
+            st.data_cb = None;
         }
     }
 }
@@ -791,7 +875,7 @@ impl std::fmt::Debug for Session {
 impl Session {
     pub fn open(host: &str, port: u16, key_store: Option<PathBuf>) -> Result<Arc<Self>, String> {
         let stream = TcpStream::connect((host, port))
-            .map_err(|e| format!("cannot reach the emulator at {host}:{port}: {e}"))?;
+            .map_err(|e| format!("无法连接模拟器 {host}:{port}（{e}）"))?;
         let _ = stream.set_nodelay(true);
         let reader = stream.try_clone().map_err(|e| e.to_string())?;
         let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
@@ -808,8 +892,7 @@ impl Session {
             op_lock: Mutex::new(()),
         });
 
-        // the writer never blocks the reader: QEMU writes to us while it
-        // waits for its own reads
+        // 模拟器等待读取期间也会发送控制器事件。
         std::thread::Builder::new()
             .name("emubt-tx".into())
             .spawn(move || {
@@ -841,6 +924,7 @@ impl Session {
             let Some(s) = weak.upgrade() else { return };
             buf.extend_from_slice(&chunk[..n]);
             let mut st = s.st.lock().unwrap();
+            // TCP 读取边界与 H4 帧边界独立，末尾残帧保留到下一批。
             while let Some(pkt) = take_h4(&mut buf) {
                 match pkt {
                     Ok(H4Packet::Event { code, params }) => st.on_event(code, &params),
@@ -848,6 +932,7 @@ impl Session {
                     Err(kind) => log::warn!(target: "emubt", "skipped H4 type 0x{kind:02x}"),
                 }
             }
+            // 本批数据和断开事件交给同一个接收端，数据先于断开事件送达。
             let out = std::mem::take(&mut st.out);
             let deliveries = std::mem::take(&mut st.deliveries);
             let found = std::mem::take(&mut st.found);
@@ -862,7 +947,7 @@ impl Session {
                     cb(Ok(d));
                 }
                 if lost {
-                    cb(Err("emulator SPP channel closed".into()));
+                    cb(Err("模拟器串口通道已关闭".into()));
                 }
             }
             if let Some(cb) = on_found {
@@ -871,17 +956,18 @@ impl Session {
                 }
             }
         }
+        // 控制器退出时，仅向仍处于打开状态的通道报告断开。
         if let Some(s) = weak.upgrade() {
             s.alive.store(false, Ordering::SeqCst);
             let mut st = s.st.lock().unwrap();
-            st.note("emulator bridge closed".into());
+            st.note("模拟器已断开".into());
             let open = st.link.as_ref().is_some_and(|l| l.rfcomm.open);
             st.link = None;
             let cb = st.data_cb.clone();
             drop(st);
             s.cv.notify_all();
             if let (true, Some(cb)) = (open, cb) {
-                cb(Err("emulator bridge closed".into()));
+                cb(Err("模拟器已断开".into()));
             }
         }
     }
@@ -903,7 +989,7 @@ impl Session {
         self.cv.notify_all();
     }
 
-    /// Run `f` under the state lock, then send what it queued.
+    /// 在同一次加锁期间收集命令，解锁后按原顺序发送。
     fn with<T>(&self, f: impl FnOnce(&mut Stack) -> T) -> T {
         let mut st = self.st.lock().unwrap();
         let r = f(&mut st);
@@ -913,7 +999,6 @@ impl Session {
         r
     }
 
-    /// Wait until `f` yields a value.
     fn wait<T>(
         &self,
         timeout: Duration,
@@ -927,25 +1012,24 @@ impl Session {
                 return Ok(v);
             }
             if !self.alive() {
-                return Err("emulator bridge closed".into());
+                return Err("模拟器已断开".into());
             }
             let now = Instant::now();
             if now >= end {
-                return Err(format!("timed out waiting for {what}"));
+                return Err(format!("等待{what}超时"));
             }
             st = self.cv.wait_timeout(st, end - now).unwrap().0;
         }
     }
 
-    /// An HCI command; returns its return parameters (Status first), or
-    /// the status of a Command Status.
+    /// HCI 返回值的首字节为命令状态。
     fn command(&self, opcode: u16, params: &[u8]) -> Result<Vec<u8>, String> {
         let _guard = self.cmd_lock.lock().unwrap();
         self.with(|st| {
             st.cmd_done = None;
             st.command(opcode, params);
         });
-        self.wait(Duration::from_secs(5), &format!("HCI command 0x{opcode:04x}"), |st| {
+        self.wait(Duration::from_secs(5), &format!("蓝牙控制器命令 0x{opcode:04x}"), |st| {
             match st.cmd_done.take() {
                 Some((op, rp)) if op == opcode => Some(rp),
                 other => {
@@ -960,25 +1044,25 @@ impl Session {
         let rp = self.command(opcode, params)?;
         match rp.first() {
             Some(0) => Ok(rp),
-            Some(s) => Err(format!("HCI command 0x{opcode:04x} failed: status 0x{s:02x}")),
-            None => Err(format!("HCI command 0x{opcode:04x}: empty reply")),
+            Some(s) => Err(format!("蓝牙控制器命令 0x{opcode:04x} 执行失败（0x{s:02x}）")),
+            None => Err(format!("蓝牙控制器命令 0x{opcode:04x} 返回空响应")),
         }
     }
 
     fn init(&self) -> Result<(), String> {
-        self.command_ok(0x0C03, &[])?; // Reset
-        let rp = self.command_ok(0x1009, &[])?; // Read BD_ADDR
-        let rb = self.command_ok(0x1005, &[])?; // Read Buffer Size
+        self.command_ok(0x0C03, &[])?; // 控制器复位
+        let rp = self.command_ok(0x1009, &[])?; // 本机蓝牙地址
+        let rb = self.command_ok(0x1005, &[])?; // 控制器缓冲区容量
         self.command_ok(0x0C01, &[0xFF, 0xFF, 0xFB, 0xFF, 0x07, 0xF8, 0xBF, 0x3D])?;
-        self.command_ok(0x0C56, &[0x01])?; // Simple Pairing Mode
-        self.command_ok(0x0C7A, &[0x01])?; // Secure Connections Host Support
-        self.command_ok(0x0C45, &[0x02])?; // Inquiry Mode: extended
+        self.command_ok(0x0C56, &[0x01])?; // 简易配对模式
+        self.command_ok(0x0C7A, &[0x01])?; // 主机支持安全连接
+        self.command_ok(0x0C45, &[0x02])?; // 扩展查询模式
         let mut name = LOCAL_NAME.as_bytes().to_vec();
         name.resize(248, 0);
         self.command_ok(0x0C13, &name)?;
         self.command_ok(0x0C24, &LOCAL_COD)?;
-        // passive LE scan for as long as the bridge is attached
-        self.command_ok(0x0C6D, &[0x01, 0x00])?; // LE Host Support
+        // 桥接期间持续被动扫描低功耗广播。
+        self.command_ok(0x0C6D, &[0x01, 0x00])?; // 主机支持低功耗蓝牙
         self.command_ok(0x200B, &[0x00, 0x60, 0x00, 0x30, 0x00, 0x00, 0x00])?;
         self.command_ok(0x200C, &[0x01, 0x00])?;
         self.with(|st| {
@@ -994,8 +1078,7 @@ impl Session {
         Ok(())
     }
 
-    /// List a band known by address and ask it for its name: once bound it
-    /// no longer answers inquiries, and its LE beacon may have been missed.
+    /// 已绑定设备可按已知地址直接请求设备名。
     pub fn add_device(&self, addr: [u8; 6]) {
         self.with(|st| {
             st.note(format!("added {} by address", format_bdaddr(&addr)));
@@ -1044,7 +1127,6 @@ impl Session {
         }
     }
 
-    /// General inquiry; `on_found` sees every response.
     pub fn inquiry(&self, length: u8, on_found: Option<FoundCallback>) -> Result<(), String> {
         self.with(|st| {
             st.on_found = on_found;
@@ -1052,7 +1134,7 @@ impl Session {
         });
         let st = self.command(0x0401, &[0x33, 0x8B, 0x9E, length, 0x00])?;
         if st.first() != Some(&0) {
-            return Err(format!("inquiry refused: {st:02x?}"));
+            return Err(format!("蓝牙控制器拒绝搜索设备（{st:02x?}）"));
         }
         Ok(())
     }
@@ -1099,7 +1181,6 @@ impl Session {
         self.close();
     }
 
-    /// Page the band, bond, encrypt and open its SPP channel.
     pub fn connect(&self, addr: [u8; 6], fallback: &[u8], unpair: bool) -> Result<(), String> {
         self.connect_target(addr, fallback, unpair, None, false)
     }
@@ -1107,8 +1188,13 @@ impl Session {
     pub fn connect_target(&self, addr: [u8; 6], fallback: &[u8], unpair: bool,
         service: Option<[u8; 16]>, reconnect_only: bool) -> Result<(), String> {
         let _op = self.op_lock.lock().unwrap();
+        self.connect_locked(addr, fallback, unpair, service, reconnect_only)
+    }
+
+    fn connect_locked(&self, addr: [u8; 6], fallback: &[u8], unpair: bool,
+        service: Option<[u8; 16]>, reconnect_only: bool) -> Result<(), String> {
         if reconnect_only && !self.paired(addr) {
-            return Err("device has no saved pairing".into());
+            return Err("找不到此设备的配对记录".into());
         }
         if self.st.lock().unwrap().link.as_ref().is_some_and(|l| l.up()) {
             self.disconnect_link();
@@ -1120,18 +1206,19 @@ impl Session {
             let mut link = Link::new(addr);
             link.service = service;
             link.reconnect_only = reconnect_only;
+            st.link_generation = st.link_generation.wrapping_add(1);
             st.link = Some(link);
             st.note(format!("connecting to {}", format_bdaddr(&addr)));
         });
         let mut params = addr.to_vec();
         params.extend_from_slice(&[0x18, 0xCC, 0x01, 0x00, 0x00, 0x00, 0x01]);
         self.command_ok(0x0405, &params)?;
-        let status = self.wait(Duration::from_secs(15), "the connection", |st| {
+        let status = self.wait(Duration::from_secs(15), "设备连接", |st| {
             st.link.as_ref()?.connected
         })?;
         if status != 0 {
             self.with(|st| st.link = None);
-            return Err(format!("the band did not answer the page (status 0x{status:02x})"));
+            return Err(format!("设备未响应连接请求（0x{status:02x}）"));
         }
 
         let result = self.secure_and_open(fallback, service, reconnect_only);
@@ -1148,16 +1235,16 @@ impl Session {
 
     fn handle(&self) -> Result<u16, String> {
         let st = self.st.lock().unwrap();
-        st.link.as_ref().filter(|l| l.up()).map(|l| l.handle).ok_or_else(|| "link lost".into())
+        st.link.as_ref().filter(|l| l.up()).map(|l| l.handle).ok_or_else(|| "蓝牙连接已断开".into())
     }
 
     fn secure_and_open(&self, fallback: &[u8], service: Option<[u8; 16]>, reconnect_only: bool) -> Result<(), String> {
-        // authenticate, re-pairing once if the band no longer has our key
+        // 首次认证返回密钥缺失时允许重新配对一次，重连模式保留现有密钥。
         for attempt in 0..2 {
             let h = self.handle()?;
             self.with(|st| st.link.as_mut().map(|l| l.auth = None));
             self.command_ok(0x0411, &h.to_le_bytes())?;
-            let status = self.wait(Duration::from_secs(60), "pairing", |st| {
+            let status = self.wait(Duration::from_secs(60), "蓝牙配对", |st| {
                 let l = st.link.as_ref()?;
                 l.auth.or_else(|| l.disconnected.map(|_| 0xFF))
             })?;
@@ -1173,21 +1260,23 @@ impl Session {
                     });
                 }
                 0x05 => {
-                    return Err("pairing was declined on the band (confirm it on the band's screen)"
+                    return Err("设备拒绝配对。重新连接时需在设备上确认配对。"
                         .into())
                 }
-                s => return Err(format!("authentication failed (status 0x{s:02x})")),
+                s => return Err(format!("蓝牙认证失败（0x{s:02x}）")),
             }
         }
         let h = self.handle()?;
+        // 控制器须同时报告成功状态和有效加密模式。
         self.command_ok(0x0413, &[h as u8, (h >> 8) as u8, 0x01])?;
-        let (st, mode) = self.wait(Duration::from_secs(10), "encryption", |st| {
+        let (st, mode) = self.wait(Duration::from_secs(10), "蓝牙加密", |st| {
             st.link.as_ref()?.encrypt
         })?;
         if st != 0 || mode == 0 {
-            return Err(format!("encryption failed (status 0x{st:02x})"));
+            return Err(format!("无法启用蓝牙加密（0x{st:02x}）"));
         }
 
+        // 指定服务 UUID 时，通道范围由该服务的 SDP 记录确定。
         let discovered = if service.is_some() {
             self.sdp_channels(service)?
         } else { self.sdp_channels(None).unwrap_or_else(|err| {
@@ -1195,12 +1284,13 @@ impl Session {
             Vec::new()
         }) };
         let channels = if service.is_some() {
-            if discovered.is_empty() { return Err("RFCOMM service unavailable".into()); }
+            if discovered.is_empty() { return Err("设备的 RFCOMM 服务不可用".into()); }
             discovered
         } else {
             prioritize_spp_channels(&discovered, fallback)
         };
         self.with(|st| st.note(format!("SPP channel order: {channels:?}")));
+        // 同一复用会话按优先级尝试各候选通道。
         self.rfcomm_open_mux()?;
         for ch in channels {
             match self.rfcomm_open_dlc(ch) {
@@ -1208,7 +1298,7 @@ impl Session {
                 Err(err) => self.with(|st| st.note(format!("RFCOMM channel {ch}: {err}"))),
             }
         }
-        Err("no SPP channel accepted the connection".into())
+        Err("设备未接受串口连接".into())
     }
 
     fn l2cap_open(&self, psm: u16) -> Result<u16, String> {
@@ -1232,17 +1322,17 @@ impl Session {
             st.signal(SIG_CONN_REQ, ident, &d);
             Some(local)
         });
-        let local = local.ok_or("link lost")?;
-        let state = self.wait(Duration::from_secs(10), "the L2CAP channel", |st| {
+        let local = local.ok_or("蓝牙连接已断开")?;
+        let state = self.wait(Duration::from_secs(10), "蓝牙数据通道", |st| {
             let link = st.link.as_mut()?;
             if !link.up() {
-                return Some(Err("link lost".to_string()));
+                return Some(Err("蓝牙连接已断开".to_string()));
             }
             let chan = link.chan(local)?;
             match chan.state {
                 ChanState::Open => Some(Ok(())),
                 ChanState::Closed => Some(Err(format!(
-                    "L2CAP channel for PSM 0x{psm:04x} refused (0x{:04x})",
+                    "设备拒绝连接服务 0x{psm:04x}（0x{:04x}）",
                     chan.refused.unwrap_or(0)
                 ))),
                 _ => None,
@@ -1281,12 +1371,12 @@ impl Session {
             params.push(0x00);
             st.send_sdp(remote, 0x06, 1, &params);
         });
-        let lists = self.wait(Duration::from_secs(10), "the SDP response", |st| {
+        let lists = self.wait(Duration::from_secs(10), "蓝牙服务查询响应", |st| {
             st.link.as_mut()?.sdp.result.take()
         });
         self.l2cap_close(cid);
         let lists = lists??;
-        let (el, _) = sdp_parse(&lists).ok_or("malformed SDP attribute lists")?;
+        let (el, _) = sdp_parse(&lists).ok_or("蓝牙服务信息格式无效")?;
         let mut channels = sdp_rfcomm_channels(&el);
         channels.retain(|ch| (1..=30).contains(ch));
         self.with(|st| st.note(format!("SDP: SPP on RFCOMM channel(s) {channels:?}")));
@@ -1302,12 +1392,12 @@ impl Session {
             st.rfcomm_send(0, true, RF_SABM | RF_PF, None, &[]);
             Some(remote_mtu.min(L2CAP_MTU) as usize)
         });
-        let mtu = mtu.ok_or("link lost")?;
-        let up = self.wait(Duration::from_secs(10), "the RFCOMM multiplexer", |st| {
+        let mtu = mtu.ok_or("蓝牙连接已断开")?;
+        let up = self.wait(Duration::from_secs(10), "串口复用会话", |st| {
             st.link.as_ref()?.rfcomm.mux_up
         })?;
         if !up {
-            return Err("the band refused the RFCOMM multiplexer".into());
+            return Err("设备拒绝建立串口复用会话".into());
         }
         self.with(|st| {
             if let Some(link) = st.link.as_mut() {
@@ -1331,7 +1421,7 @@ impl Session {
             pn.extend_from_slice(&[0x00, RFCOMM_CREDITS]);
             st.rfcomm_send(0, true, RF_UIH, None, &rfcomm_mux(MUX_PN, true, &pn));
         });
-        let (n1, credits, cfc) = self.wait(Duration::from_secs(10), "RFCOMM parameters", |st| {
+        let (n1, credits, cfc) = self.wait(Duration::from_secs(10), "串口参数", |st| {
             st.link.as_ref()?.rfcomm.pn
         })?;
         self.with(|st| {
@@ -1343,11 +1433,11 @@ impl Session {
             rf.rx_given = RFCOMM_CREDITS as u32;
             st.rfcomm_send(dlci, true, RF_SABM | RF_PF, None, &[]);
         });
-        let ua = self.wait(Duration::from_secs(10), "the RFCOMM channel", |st| {
+        let ua = self.wait(Duration::from_secs(10), "串口通道", |st| {
             st.link.as_ref()?.rfcomm.ua
         })?;
         if !ua {
-            return Err("refused".into());
+            return Err("设备拒绝连接".into());
         }
         self.with(|st| {
             let msc = [(dlci << 2) | 0x03, 0x8D];
@@ -1361,15 +1451,14 @@ impl Session {
         Ok(())
     }
 
-    /// Data to the band's SPP channel.
     pub fn send(&self, data: &[u8]) -> Result<(), String> {
-        let n1 = self.max_send_len().ok_or("not connected")?;
+        let n1 = self.max_send_len().ok_or("设备未连接")?;
         for chunk in data.chunks(n1.max(1)) {
             let waited = Instant::now();
-            self.wait(Duration::from_secs(10), "RFCOMM credits", |st| {
+            self.wait(Duration::from_secs(10), "串口发送额度", |st| {
                 let rf = &mut st.link.as_mut()?.rfcomm;
                 if !rf.open {
-                    return Some(Err("SPP channel closed".to_string()));
+                    return Some(Err("串口通道已关闭".to_string()));
                 }
                 if rf.tx_credits == 0 {
                     return None;
@@ -1399,7 +1488,7 @@ impl Session {
         };
         if let Some(h) = handle {
             let _ = self.command(0x0406, &[h as u8, (h >> 8) as u8, 0x13]);
-            let _ = self.wait(Duration::from_secs(3), "the disconnection", |st| {
+            let _ = self.wait(Duration::from_secs(3), "设备断开", |st| {
                 st.link.as_ref().map_or(Some(()), |l| l.disconnected.map(|_| ()))
             });
         }
