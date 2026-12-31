@@ -1555,7 +1555,7 @@ impl BluetoothInterface for StdImp {
         match connect_type {
             ConnectType::SPP => {
                 let app = Self::app().ok_or(ConnectError::DeviceNotFound)?;
-                let remove_bond = unpair_before_connect.unwrap_or(false);
+                let remove_bond = unpair_before_connect.unwrap_or(true);
                 app.btclassic_spp()
                     .connect(&addr, remove_bond, &fallback_channels)
                     .map_err(|_| ConnectError::DeviceNotFound)
@@ -1625,7 +1625,7 @@ impl BluetoothInterface for StdImp {
             ConnectType::BLE => Box::pin(self.connect_addressed_ble(addr, persistent)),
             ConnectType::SPP => Box::pin(async move {
                 let app = Self::app().ok_or(ConnectError::DeviceNotFound)?;
-                let remove_bond = unpair_before_connect.unwrap_or(false);
+                let remove_bond = unpair_before_connect.unwrap_or(true);
                 tokio::task::spawn_blocking(move || {
                     app.btclassic_spp()
                         .connect(&addr, remove_bond, &fallback_channels)
